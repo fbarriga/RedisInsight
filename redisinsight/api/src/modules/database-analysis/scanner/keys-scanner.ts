@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { chunk } from 'lodash';
+import { Injectable, Logger } from '@nestjs/common';
 import { getTotalKeys } from 'src/modules/redis/utils';
 import { KeyInfoProvider } from 'src/modules/database-analysis/scanner/key-info/key-info.provider';
 import {
@@ -10,6 +11,8 @@ import { ScanFilter } from 'src/modules/database-analysis/models/scan-filter';
 
 @Injectable()
 export class KeysScanner {
+  private logger = new Logger('KeysScanner');
+
   constructor(private readonly keyInfoProvider: KeyInfoProvider) {}
 
   async scan(client: RedisClient, opts: { filter: ScanFilter }) {
@@ -64,25 +67,53 @@ export class KeysScanner {
       keys = keys.concat(keysResp);
     }
 
-    const [sizes, types, ttls] = await Promise.all([
-      client.sendPipeline(
-        keys.map((key) => ['memory', 'usage', key, 'samples', '0']),
-      ),
-      client.sendPipeline(
-        keys.map((key) => ['type', key]),
-        { replyEncoding: 'utf8' },
-      ),
-      client.sendPipeline(keys.map((key) => ['ttl', key])),
-    ]);
+    // TODO: scan-filter.ts: count is hardcoded to 10_000 while it can work up to millions. Expose that number somewhere.
+    let sizes = [];
+    let types = [];
+    let ttls = [];
 
-    const lengths = await Promise.all(
-      keys.map(async (key, i) => {
-        const strategy = this.keyInfoProvider.getStrategy(
-          types[i][1] as string,
-        );
-        return strategy.getLengthSafe(client, key);
-      }),
-    );
+    let batchKeys = chunk(keys, 10_000);
+    let batchCount = 0;
+    for (let batch of batchKeys) {
+      batchCount += 1;
+      const [_sizes, _types, _ttls] = await Promise.all([
+        client.sendPipeline(
+          batch.map((key) => ['memory', 'usage', key, 'samples', '0']),
+        ),
+        client.sendPipeline(
+          batch.map((key) => ['type', key]),
+          { replyEncoding: 'utf8' },
+        ),
+        client.sendPipeline(batch.map((key) => ['ttl', key])),
+      ]);
+      sizes = sizes.concat(_sizes);
+      types = types.concat(_types);
+      ttls = ttls.concat(_ttls);
+
+      this.logger.debug(
+        'First Pass: Key scan batch processed',
+        { batch: batchCount, totalBatches: batchKeys.length }
+      );
+    }
+
+    batchCount = 0;
+    batchKeys = chunk(keys, 30_000);
+    let lengths = [];
+    for (let batch of batchKeys) {
+      batchCount += 1;
+      lengths = lengths.concat(await Promise.all(
+        batch.map(async (key, i) => {
+          const strategy = this.keyInfoProvider.getStrategy(
+            types[i][1] as string,
+          );
+          return strategy.getLengthSafe(client, key);
+        }),
+      ));
+      this.logger.debug(
+        'Second Pass: Key scan batch processed',
+        { batch: batchCount, totalBatches: batchKeys.length }
+      );
+    }
 
     const nodeKeys = [];
     for (let i = 0; i < keys.length; i += 1) {
